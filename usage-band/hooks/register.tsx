@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionUsage } from 'claude-code'
 
 import type { Cache, DayLog, MonthLog, Snapshot, Tokens, Trend } from '../types'
-import { addUsage, asLimits, bar, cacheAlerts, fromProxy, proxyWillPing, cacheLeft, compactLine, dayLevels, elapsedFraction, emptyCache, emptyTokens, emptyTrend, endTurn, explain, freshestLimits, isPaused, leadMs, mayPing, mode, pingMissed, projected, recordDay, recordPing, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, warnings } from './summarize'
-import type { Limit, ProxyChat, Segment } from './summarize'
+import { addUsage, asLedger, asLimits, bar, cacheAlerts, fromProxy, proxyWillPing, cacheLeft, compactLine, dayLevels, elapsedFraction, emptyCache, emptyTokens, emptyTrend, endTurn, explain, freshestLimits, isPaused, leadMs, mayPing, mode, pingDelta, pingMissed, projected, recordDay, recordPing, recordPings, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, warnings } from './summarize'
+import type { Limit, PingLedger, ProxyChat, Segment } from './summarize'
 import { dayTilesSvg, gaugeSvg, iconSvg, mascotSvg, miniMeterSvg, paceSvg, ringSvg, splitSvg, thermometerSvg } from './art'
 import type { IconName } from './art'
 
@@ -82,7 +82,11 @@ const asMonthLog = (v: unknown): MonthLog | null => {
   if (!v || typeof v !== 'object') return null
   const { month, since, api, plan } = v as Record<string, unknown>
   const isMoney = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0
-  return typeof month === 'string' && typeof since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(since) && isMoney(api) && isMoney(plan) ? { month, since, api, plan } : null
+  if (!(typeof month === 'string' && typeof since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(since) && isMoney(api) && isMoney(plan))) return null
+  const p = (v as { ping?: unknown }).ping as Record<string, unknown> | undefined
+  const ping = p && isMoney(p.n) && isMoney(p.read) && isMoney(p.written)
+    ? { n: p.n, read: p.read, written: p.written, usd: isMoney(p.usd) ? p.usd : 0, unpriced: isMoney(p.unpriced) ? p.unpriced : 0 } : undefined
+  return ping ? { month, since, api, plan, ping } : { month, since, api, plan }
 }
 
 // Keep-warm per chat, kept in the store by session id so it survives a reload or a resume.
@@ -170,6 +174,17 @@ async function route($: EngineInterface, port: number | null) {
   proxyState.isRouted = port != null
 }
 
+// The proxy's pings are billed but not in Claude Code's cost, so they are added to the month's log
+// from the proxy's own totals. The cursor (the last totals counted) is shared by every chat, so a
+// ping is counted once however many chats are open. A proxy that is older, with no ledger, adds nothing.
+async function countPings($: EngineInterface, ledger: PingLedger | null, now: number) {
+  if (!ledger) return
+  const { delta, cursor } = pingDelta(asLedger(await $.store.get('pingCursor')), ledger)
+  await $.store.set('pingCursor', cursor)
+  const log = recordPings(asMonthLog(await $.store.get('monthLog')), now, delta)
+  if (delta && log) await $.store.set('monthLog', log)
+}
+
 // Every tick with proxy keep-warm on: start the proxy if it isn't running, route this chat through
 // it while it answers (and back to the API after two misses), and tell it this chat's keep-warm.
 // Returns what the proxy knows of this chat, or null while it doesn't cover it.
@@ -199,6 +214,7 @@ async function proxyTick($: EngineInterface, ch: Chat, o: ProxyOptions, isOn: bo
     return null
   }
   proxyState.fails = 0
+  await countPings($, asLedger((health as { ledger?: unknown }).ledger), now)
   if (!proxyState.isRouted) {
     await route($, o.port)
     await kw($, o.port, '/_kw/options', opts)

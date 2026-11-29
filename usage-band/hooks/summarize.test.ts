@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { addUsage, asLimits, bar, barSvg, cacheAlerts, cacheHit, cacheLeft, cacheSegment, cacheTtl, clock, compactLine, dayKey, dayLevels, emptyCache, emptyTokens, emptyTrend, endTurn, eta, explain, fmtLeft, freshestLimits, isPaused, mayPing, pingMissed, mode, projected, recordDay, recordPing, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, turnsLeft, warnings } from './summarize'
+import { addUsage, asLimits, bar, barSvg, cacheAlerts, cacheHit, cacheLeft, cacheSegment, cacheTtl, clock, compactLine, dayKey, dayLevels, emptyCache, emptyTokens, emptyTrend, endTurn, eta, explain, fmtLeft, freshestLimits, isPaused, mayPing, pingMissed, mode, projected, recordDay, recordPing, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, turnsLeft, warnings, pingDelta, recordPings, asLedger, pingUsd, priceOf } from './summarize'
 import type { SuggestInput } from './summarize'
 import type { Segment } from './summarize'
 
@@ -344,4 +344,74 @@ test('spentReport: empty, API spend, plan value, and the month-end pace', () => 
   const both = spentReport({ month: '2026-10', since: '2026-10-17', api: 1, plan: 40 }, at(18)).split('\n')
   expect(both).toEqual(['October spend (tracked since Oct 17)', 'API spend: $1.00', 'Plan usage: $40.00 at API prices (included in your plan)']) // 2 days tracked: too early to extrapolate
   expect(spentReport({ month: '2026-10', since: '2026-10-01', api: 0, plan: 36 }, at(18))).toContain('On pace for ~$62.00 plan value by month end')
+})
+
+const r6 = (n: number | null) => (n == null ? n : Math.round(n * 1e6) / 1e6) // floating-point sums, compared to six places
+const use = (o: Partial<Record<string, number>> = {}) => ({ pings: 1, read: 0, written: 0, written1h: 0, input: 0, output: 0, ...o })
+
+test('asLedger: only a well-formed ledger from the proxy', () => {
+  const good = { epoch: 'a1', models: { 'claude-sonnet-5-5': use({ pings: 2, read: 100 }) } }
+  expect(asLedger({ ...good, extra: 1 })).toEqual(good)
+  expect(asLedger({ epoch: 'a1', models: { m: { pings: 'x' }, ok: use() } })).toEqual({ epoch: 'a1', models: { ok: use() } }) // a bad model entry is left out
+  for (const bad of [null, 'x', {}, { epoch: '', models: {} }, { epoch: 'a', models: [] }, { epoch: 'a' }]) expect(asLedger(bad)).toBeNull()
+})
+
+test('priceOf: the model id as Claude Code sends it, or no price', () => {
+  expect(priceOf('claude-sonnet-5-5')).toMatchObject({ in: 2, out: 10, read: 0.1, w5: 2.5, w1: 4 })
+  expect(priceOf('Claude-Sonnet-5-5[1m]')).toEqual(priceOf('claude-sonnet-5-5'))
+  expect(priceOf('claude-sonnet-4-20250514')).toMatchObject({ in: 3, read: 0.3 }) // a dated id
+  expect(priceOf('claude-opus-5-5#long')).toEqual(priceOf('claude-opus-5-5')) // one price for any prompt size
+  expect(priceOf('claude-haiku-5-5')).toMatchObject({ in: 0.1, read: 0.01 })
+  expect(priceOf('claude-haiku-5-5#long')).toMatchObject({ in: 0.5, out: 2.5, read: 0.05, w5: 0.625, w1: 1 }) // over 100k tokens
+  expect(priceOf('claude-mystery-9')).toBeNull()
+})
+
+test('pingUsd: reads, writes (5 minutes and 1 hour), input and output at API prices', () => {
+  // Sonnet 5.5: $2 in, $10 out, $0.10 read, $2.50 write (5m), $4 write (1h) per million.
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ read: 1e6 })))).toBe(0.1)
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 1e6 })))).toBe(2.5)
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 1e6, written1h: 1e6 })))).toBe(4)
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 2e6, written1h: 1e6 })))).toBe(6.5) // 1M of each kind
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ input: 1e6, output: 1e6 })))).toBe(12)
+  expect(r6(pingUsd('claude-opus-4-6', use({ read: 1e6 })))).toBe(0.5)
+  expect(r6(pingUsd('claude-haiku-5-5', use({ read: 1e6 })))).toBe(0.01)
+  expect(r6(pingUsd('claude-haiku-5-5#long', use({ read: 1e6 })))).toBe(0.05) // five times as much over 100k tokens
+  expect(pingUsd('claude-mystery-9', use({ read: 1e6 }))).toBeNull()
+})
+
+test('pingDelta: counts each ping once, prices what it can, and a restarted proxy from zero', () => {
+  const a = { epoch: 'a', models: { 'claude-sonnet-5-5': use({ pings: 2, read: 1e6 }) } }
+  const first = pingDelta(null, a)
+  expect(first.cursor).toBe(a)
+  expect({ ...first.delta, usd: r6(first.delta!.usd!) }).toEqual({ n: 2, read: 1e6, written: 0, usd: 0.1, unpriced: 0 }) // first sight: everything so far
+  const b = { epoch: 'a', models: { 'claude-sonnet-5-5': use({ pings: 5, read: 3e6, written: 4e5 }), 'claude-mystery-9': use({ pings: 1, read: 5e5 }) } }
+  const next = pingDelta(a, b)
+  expect({ ...next.delta, usd: r6(next.delta!.usd!) }).toEqual({ n: 4, read: 2.5e6, written: 4e5, usd: 1.2, unpriced: 1 }) // 2M read $0.20, 0.4M written $1.00
+  expect(pingDelta(b, b).delta).toBeNull() // nothing new
+  const restarted = { epoch: 'z', models: { 'claude-sonnet-5-5': use({ read: 5e4 }) } }
+  expect(pingDelta(b, restarted).delta?.n).toBe(1)
+  expect(pingDelta(b, { epoch: 'a', models: { 'claude-sonnet-5-5': use({ pings: 1 }) } }).delta).toBeNull() // went backwards: nothing counted
+})
+
+test('recordPings: adds up in the month, on top of or without spend; a new month starts fresh', () => {
+  const d = (n: number, read: number, written: number, usd: number, unpriced = 0) => ({ n, read, written, usd, unpriced })
+  expect(recordPings(null, at(9), null)).toBeNull()
+  let log = recordPings(null, at(9), d(2, 100e3, 0, 0.01))
+  expect(log).toEqual({ month: '2026-10', since: '2026-10-09', api: 0, plan: 0, ping: d(2, 100e3, 0, 0.01) })
+  log = recordSpend(log, at(9), 1.5, false) // spend keeps the pings
+  log = recordPings(log, at(9), d(1, 60e3, 20e3, 0.05, 1))
+  expect({ ...log, ping: { ...log!.ping!, usd: r6(log!.ping!.usd!) } }).toEqual({ month: '2026-10', since: '2026-10-09', api: 1.5, plan: 0, ping: d(3, 160e3, 20e3, 0.06, 1) })
+  expect(recordPings(log, new Date(2026, 10, 1, 12).getTime(), d(1, 1, 0, 0))).toEqual({ month: '2026-11', since: '2026-11-01', api: 0, plan: 0, ping: d(1, 1, 0, 0) })
+})
+
+test('spentReport: names the proxy pings apart from the spend, with an estimate where there is a price', () => {
+  const head = ['October spend (tracked since Oct 17)']
+  const priced = spentReport({ month: '2026-10', since: '2026-10-17', api: 0, plan: 0, ping: { n: 4, read: 240e3, written: 0, usd: 0.024, unpriced: 0 } }, at(18)).split('\n')
+  expect(priced).toEqual([...head, 'Keep-warm proxy pings: 4 (240k read from cache), ~$0.02 at API prices, not included above'])
+  const tiny = spentReport({ month: '2026-10', since: '2026-10-17', api: 2, plan: 0, ping: { n: 1, read: 1.5e6, written: 30e3, usd: 0.004, unpriced: 0 } }, at(18)).split('\n')
+  expect(tiny[2]).toBe('Keep-warm proxy pings: 1 (1.5M read from cache, 30k written), ~<$0.01 at API prices, not included above')
+  const none = spentReport({ month: '2026-10', since: '2026-10-17', api: 2, plan: 0, ping: { n: 3, read: 90e3, written: 0, usd: 0, unpriced: 3 } }, at(18)).split('\n')
+  expect(none[2]).toBe('Keep-warm proxy pings: 3 (90k read from cache), not included above') // no model with a price: tokens only
+  const some = spentReport({ month: '2026-10', since: '2026-10-17', api: 2, plan: 0, ping: { n: 3, read: 90e3, written: 0, usd: 0.5, unpriced: 1 } }, at(18)).split('\n')
+  expect(some[2]).toBe('Keep-warm proxy pings: 3 (90k read from cache), ~$0.50 at API prices for the 2 on models with a price, not included above')
 })

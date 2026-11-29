@@ -15,7 +15,7 @@ import https from 'node:https'
 import { pathToFileURL } from 'node:url'
 import zlib from 'node:zlib'
 
-export const VERSION = '1'
+export const VERSION = '2'
 const DAY_MS = 86400e3
 const TICK_MS = 5e3
 const CONTROL_HEADER = 'x-kw-client' // control calls must carry it, so a web page can't make them without a preflight
@@ -61,6 +61,24 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
   const chats = new Map() // session id → what to replay, and how warming it is going
   const wanted = new Map() // session id → keep-warm on/off, as usage-band set it
   const stats = { forwarded: 0, controls: 0, pings: 0, hits: 0, misses: 0, day: '', pingsToday: 0, lastActivity: now() }
+  // What the pings used, added up per model since this proxy started (counts only: no content).
+  // Claude Code's own cost figure never includes a ping, so usage-band reads this to add pings to
+  // the month's spend. epoch tells a restarted proxy (totals back at zero) from the same one.
+  const ledger = { epoch: `${now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, models: {} }
+  // A request with a prompt over 100k tokens goes in its own entry (`model#long`): some models charge
+  // more for long prompts, and usage-band prices each entry.
+  const LONG_PROMPT = 100000
+  const noteUse = (model, ttlMs, u) => {
+    const key = u && contextTokens(u) > LONG_PROMPT ? `${model}#long` : model
+    const m = (ledger.models[key] ??= { pings: 0, read: 0, written: 0, written1h: 0, input: 0, output: 0 })
+    m.pings++
+    if (!u) return
+    m.read += u.cache_read_input_tokens ?? 0
+    m.written += u.cache_creation_input_tokens ?? 0
+    if (ttlMs > 600e3) m.written1h += u.cache_creation_input_tokens ?? 0
+    m.input += u.input_tokens ?? 0
+    m.output += u.output_tokens ?? 0
+  }
 
   const send = (path, method, headers, body) =>
     transport.request({ protocol: up.protocol, hostname: up.hostname, port: up.port || undefined, path, method, headers: { ...headers, host: up.host } })
@@ -85,7 +103,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
     if (isMain) {
       const text = body.toString('utf8')
       const prev = chats.get(id)
-      chat = { id, path: req.url, headers, body, at: now(), ttlMs: ttlOf(text), isStream: /"stream"\s*:\s*true/.test(text),
+      chat = { id, path: req.url, headers, body, at: now(), ttlMs: ttlOf(text), model: /"model"\s*:\s*"([^"]{1,100})"/.exec(text)?.[1] ?? 'unknown', isStream: /"stream"\s*:\s*true/.test(text),
         ctx: prev?.ctx ?? 0, pings: 0, missed: false, stopped: false, lastPing: null }
       chats.set(id, chat)
     }
@@ -122,7 +140,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
     const { pathname } = new URL(req.url, 'http://x')
     let input = {}
     if (body.length) try { input = JSON.parse(body.toString('utf8')) } catch { return json(400, { error: 'bad json' }) }
-    if (pathname === '/_kw/health') return json(200, { ok: true, version: VERSION, controls: stats.controls, forwarded: stats.forwarded, chats: chats.size, pings: stats.pings, hits: stats.hits, misses: stats.misses })
+    if (pathname === '/_kw/health') return json(200, { ok: true, version: VERSION, controls: stats.controls, forwarded: stats.forwarded, chats: chats.size, pings: stats.pings, hits: stats.hits, misses: stats.misses, ledger })
     if (pathname === '/_kw/options' && req.method === 'POST') {
       for (const k of ['maxPings', 'minTokens', 'dailyCap']) if (Number.isFinite(input[k]) && input[k] >= 0) opts[k] = input[k]
       return json(200, opts)
@@ -165,10 +183,12 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
       const { 'accept-encoding': _, ...headers } = chat.headers
       const out = send(chat.path, 'POST', headers, chat.body)
       let isDone = false
+      let usage = null
       const done = (result) => {
         if (isDone) return
         isDone = true
         chat.lastPing = { at, result }
+        noteUse(chat.model, chat.ttlMs, usage)
         out.destroy()
         resolve(result)
       }
@@ -185,6 +205,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
           const u = messageStartUsage(head)
           if (!u && head.length < 64e3) return
           const missed = u ? isMiss(u) : false
+          usage = u
           chat.at = at // either way the cache is warm now
           if (missed) { chat.missed = true; stats.misses++ } else stats.hits++
           done(missed ? 'miss' : 'hit')
@@ -221,7 +242,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
 
   const isIdle = () => chats.size === 0 && now() - stats.lastActivity > DAY_MS
 
-  return { handle, tick, isIdle, chats, wanted, stats, opts }
+  return { handle, tick, isIdle, chats, wanted, stats, opts, ledger }
 }
 
 // Run as a program: listen on loopback, tick, and exit after a day with nothing to do.

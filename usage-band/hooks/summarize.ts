@@ -1,4 +1,4 @@
-import type { Cache, DayLog, DayTile, MonthLog, Snapshot, Suggestion, Tokens, Trend } from '../types'
+import type { Cache, DayLog, DayTile, MonthLog, PingUse, Snapshot, Suggestion, Tokens, Trend } from '../types'
 
 export type Mode = 'plan' | 'api' | 'usage'
 export type Level = 'success' | 'warning' | 'error'
@@ -176,6 +176,96 @@ export type ProxyChat = { on: boolean; at: number | null; ttlMs: number | null; 
 // the cache later than this chat knows of, the countdown starts from there.
 export const fromProxy = (c: Cache, p: Pick<ProxyChat, 'at' | 'ttlMs'>): Cache =>
   c.active || p.at == null || p.at <= (c.at ?? -Infinity) ? c : { ...c, at: p.at, ttlMs: p.ttlMs ?? c.ttlMs, alerted: [] }
+
+// What one model's pings used, as the proxy adds it up (GET /_kw/health → ledger.models). written1h:
+// the part of written that was cached for an hour (it costs more than a 5-minute write).
+export type ModelUse = { pings: number; read: number; written: number; written1h: number; input: number; output: number }
+
+// The proxy's ledger of its pings since it started. epoch changes when the proxy restarts, which
+// sets its totals back to zero.
+export type PingLedger = { epoch: string; models: Record<string, ModelUse> }
+
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0
+
+// A well-formed ledger as the proxy sends it, else null. A model entry that isn't well-formed is left out.
+export const asLedger = (v: unknown): PingLedger | null => {
+  if (!v || typeof v !== 'object') return null
+  const { epoch, models } = v as { epoch?: unknown; models?: unknown }
+  if (typeof epoch !== 'string' || !epoch || !models || typeof models !== 'object' || Array.isArray(models)) return null
+  const out: Record<string, ModelUse> = {}
+  for (const [name, m] of Object.entries(models)) {
+    const { pings, read, written, written1h, input, output } = (m ?? {}) as Record<string, unknown>
+    if (isCount(pings) && isCount(read) && isCount(written) && isCount(written1h) && isCount(input) && isCount(output))
+      out[name] = { pings, read, written, written1h, input, output }
+  }
+  return { epoch, models: out }
+}
+
+// --- Ping prices --------------------------------------------------------------------------
+// API prices in USD per million tokens, from Anthropic's model pricing table: input, output, cache
+// read ("hits and refreshes"), and cache write for 5 minutes and for 1 hour. Prices change, so check
+// them against that table when models change. A model that is not listed has no price: its pings
+// are counted but not priced. A model with a different price for prompts over 100k tokens lists it
+// as `long`; the proxy sends those pings as `model#long`.
+type Price = { in: number; out: number; read: number; w5: number; w1: number; long?: Price }
+const price = (i: number, out: number, read: number, w5: number, w1: number, long?: Price): Price => ({ in: i, out, read, w5, w1, long })
+const PRICES: Record<string, Price> = {
+  'claude-fable-5-2': price(8, 40, 0.2, 10, 16),
+  'claude-mythos-5-2': price(8, 40, 0.2, 10, 16),
+  'claude-opus-5-5': price(4, 20, 0.2, 5, 8),
+  'claude-sonnet-5-5': price(2, 10, 0.1, 2.5, 4),
+  'claude-haiku-5-5': price(0.1, 0.5, 0.01, 0.125, 0.2, price(0.5, 2.5, 0.05, 0.625, 1)),
+  'claude-fable-5-1': price(10, 50, 0.25, 12.5, 20),
+  'claude-mythos-5-1': price(10, 50, 0.25, 12.5, 20),
+  'claude-fable-5': price(10, 50, 1, 12.5, 20),
+  'claude-mythos-5': price(10, 50, 1, 12.5, 20),
+  'claude-opus-5': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-8': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-7': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-6': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-5': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-1': price(15, 75, 1.5, 18.75, 30),
+  'claude-opus-4': price(15, 75, 1.5, 18.75, 30),
+  'claude-sonnet-5': price(2, 10, 0.2, 2.5, 4),
+  'claude-sonnet-4-6': price(3, 15, 0.3, 3.75, 6),
+  'claude-sonnet-4-5': price(3, 15, 0.3, 3.75, 6),
+  'claude-sonnet-4': price(3, 15, 0.3, 3.75, 6),
+  'claude-haiku-4-5': price(1, 5, 0.1, 1.25, 2),
+}
+
+// The price of a ledger entry's model: the id as Claude Code sends it, without a [1m] suffix or a
+// date, and `#long` for a prompt over 100k tokens. Null when the model has no listed price.
+export const priceOf = (model: string): Price | null => {
+  const isLong = model.endsWith('#long')
+  const p = PRICES[model.toLowerCase().replace(/#long$/, '').replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')]
+  return p ? (isLong && p.long ? p.long : p) : null
+}
+
+// What these pings cost at API prices: null for a model with no listed price.
+export const pingUsd = (model: string, u: Pick<ModelUse, 'read' | 'written' | 'written1h' | 'input' | 'output'>): number | null => {
+  const p = priceOf(model)
+  return p ? (u.input * p.in + u.output * p.out + u.read * p.read + (u.written - u.written1h) * p.w5 + u.written1h * p.w1) / 1e6 : null
+}
+
+// The pings made since the cursor (the last ledger counted), priced, and the new cursor. The same
+// proxy: the difference; a restarted one: all of its totals. A total that went down (never, from one
+// proxy) counts nothing for that model.
+export const pingDelta = (cursor: PingLedger | null, now: PingLedger): { delta: PingUse | null; cursor: PingLedger } => {
+  const base = cursor?.epoch === now.epoch ? cursor.models : {}
+  const delta: PingUse = { n: 0, read: 0, written: 0, usd: 0, unpriced: 0 }
+  for (const [model, m] of Object.entries(now.models)) {
+    const b = base[model]
+    const d = { pings: m.pings - (b?.pings ?? 0), read: m.read - (b?.read ?? 0), written: m.written - (b?.written ?? 0), written1h: m.written1h - (b?.written1h ?? 0), input: m.input - (b?.input ?? 0), output: m.output - (b?.output ?? 0) }
+    if (Object.values(d).some(n => n < 0) || d.pings <= 0) continue
+    delta.n += d.pings
+    delta.read += d.read
+    delta.written += d.written
+    const usd = pingUsd(model, d)
+    if (usd == null) delta.unpriced = (delta.unpriced ?? 0) + d.pings
+    else delta.usd = (delta.usd ?? 0) + usd
+  }
+  return { delta: delta.n > 0 ? delta : null, cursor: now }
+}
 
 // Whether the proxy will still ping this chat before it lapses.
 export const proxyWillPing = (p: ProxyChat | null) => !!p && p.on && p.pingsLeft > 0 && !p.missed && !p.stopped
@@ -476,6 +566,19 @@ export const recordSpend = (log: MonthLog | null, now: number, deltaUsd: number,
   return isPlan ? { ...base, plan: base.plan + deltaUsd } : { ...base, api: base.api + deltaUsd }
 }
 
+// Adds the pings the proxy sent to the month's log; a new month starts a fresh log.
+export const recordPings = (log: MonthLog | null, now: number, delta: PingUse | null): MonthLog | null => {
+  if (!delta || !(delta.n > 0)) return log
+  const today = dayKey(now)
+  const month = today.slice(0, 7)
+  const base: MonthLog = log?.month === month ? log : { month, since: today, api: 0, plan: 0 }
+  const was = base.ping ?? { n: 0, read: 0, written: 0, usd: 0, unpriced: 0 }
+  return { ...base, ping: { n: was.n + delta.n, read: was.read + delta.read, written: was.written + delta.written, usd: (was.usd ?? 0) + (delta.usd ?? 0), unpriced: (was.unpriced ?? 0) + (delta.unpriced ?? 0) } }
+}
+
+// Tokens as 1.2M / 340k / 900.
+const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
+
 const usd = (n: number) => `$${n.toFixed(2)}`
 
 // What /spent says: API spend, plan value, and where the month lands at the pace so far.
@@ -483,15 +586,22 @@ export const spentReport = (log: MonthLog | null, now: number): string => {
   const d = new Date(now)
   const name = d.toLocaleDateString('en-US', { month: 'long' })
   const cur = log?.month === dayKey(now).slice(0, 7) ? log : null
-  if (!cur || cur.api + cur.plan <= 0) return `No spend tracked in ${name} yet: turns are added up as they finish, in every session.`
+  if (!cur || cur.api + cur.plan + (cur.ping?.n ?? 0) <= 0) return `No spend tracked in ${name} yet: turns are added up as they finish, in every session.`
   const [y, m, day] = cur.since.split('-').map(Number) as [number, number, number]
   const since = new Date(y, m - 1, day).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const lines = [`${name} spend (tracked since ${since})`]
   if (cur.api > 0) lines.push(`API spend: ${usd(cur.api)}`)
   if (cur.plan > 0) lines.push(`Plan usage: ${usd(cur.plan)} at API prices (included in your plan)`)
+  // Pings are not in the figures above: Claude Code's cost counts a chat's own requests only.
+  if (cur.ping) {
+    const { n, read, written, usd: cost = 0, unpriced = 0 } = cur.ping
+    const used = `${tokens(read)} read from cache${written > 0 ? `, ${tokens(written)} written` : ''}`
+    const price = unpriced >= n ? '' : `, ~${cost < 0.01 ? '<$0.01' : usd(cost)} at API prices${unpriced > 0 ? ` for the ${n - unpriced} on models with a price` : ''}`
+    lines.push(`Keep-warm proxy pings: ${n} (${used})${price}, not included above`)
+  }
   const tracked = d.getDate() - day + 1
   const daysLeft = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate() - d.getDate()
   const total = cur.api > 0 ? cur.api : cur.plan
-  if (tracked >= 3 && daysLeft > 0) lines.push(`On pace for ~${usd(total + (total / tracked) * daysLeft)}${cur.api > 0 ? ' API spend' : ' plan value'} by month end`)
+  if (total > 0 && tracked >= 3 && daysLeft > 0) lines.push(`On pace for ~${usd(total + (total / tracked) * daysLeft)}${cur.api > 0 ? ' API spend' : ' plan value'} by month end`)
   return lines.join('\n')
 }
