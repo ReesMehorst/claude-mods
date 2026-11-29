@@ -35,8 +35,9 @@ export type DayTile = { label: string; level: -1 | 0 | 1 | 2 | 3 | 4; isToday: b
 // sessions. api: billed on API credits; plan: value of plan usage at API prices (included in the plan).
 // since: first day (YYYY-MM-DD) of the month with any spend tracked. ping: what the keep-warm proxy's
 // pings used this month; they are billed but not in Claude Code's cost figure, so they are counted
-// apart, in tokens.
-export type PingUse = { n: number; read: number; written: number }
+// apart: counted, in tokens, and priced as an estimate at API prices for the models that have a price.
+// usd: that estimate; unpriced: pings on a model with no price (not in usd).
+export type PingUse = { n: number; read: number; written: number; usd?: number; unpriced?: number }
 export type MonthLog = { month: string; since: string; api: number; plan: number; ping?: PingUse }
 
 declare module 'claude-code' {

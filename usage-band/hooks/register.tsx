@@ -84,7 +84,8 @@ const asMonthLog = (v: unknown): MonthLog | null => {
   const isMoney = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0
   if (!(typeof month === 'string' && typeof since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(since) && isMoney(api) && isMoney(plan))) return null
   const p = (v as { ping?: unknown }).ping as Record<string, unknown> | undefined
-  const ping = p && isMoney(p.n) && isMoney(p.read) && isMoney(p.written) ? { n: p.n, read: p.read, written: p.written } : undefined
+  const ping = p && isMoney(p.n) && isMoney(p.read) && isMoney(p.written)
+    ? { n: p.n, read: p.read, written: p.written, usd: isMoney(p.usd) ? p.usd : 0, unpriced: isMoney(p.unpriced) ? p.unpriced : 0 } : undefined
   return ping ? { month, since, api, plan, ping } : { month, since, api, plan }
 }
 

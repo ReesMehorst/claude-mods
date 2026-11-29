@@ -208,25 +208,38 @@ test('reads a gzip reply for the context size, and pings without asking for one'
   } finally { await s.close() }
 })
 
-test('the ledger adds up what the pings read and wrote, and never counts real turns', async () => {
+test('the ledger adds up what the pings used per model, and never counts real turns', async () => {
   const s = await setup()
   try {
-    await s.turn()
+    await s.turn() // BODY names model "m"
     await s.ctl('/_kw/chat/chat-a', { on: true })
     let h = await (await s.ctl('/_kw/health')).json()
-    assert.equal(h.ledger.pings, 0)
+    assert.deepEqual(h.ledger.models, {}) // a real turn is not a ping
     assert.match(h.ledger.epoch, /^[a-z0-9]+$/)
     s.advance(250e3)
     assert.equal(await s.proxy.tick(), 1) // a hit: 60000 read
     h = await (await s.ctl('/_kw/health')).json()
-    assert.deepEqual({ ...h.ledger, epoch: undefined }, { epoch: undefined, pings: 1, read: 60000, written: 0, input: 5, output: 1 })
+    assert.deepEqual(h.ledger.models, { m: { pings: 1, read: 60000, written: 0, written1h: 0, input: 5, output: 1 } })
     s.api.usage = MISS
     s.advance(250e3)
-    assert.equal(await s.proxy.tick(), 1) // a miss: 60000 written
+    assert.equal(await s.proxy.tick(), 1) // a miss: 60000 written, on the 5-minute cache
     h = await (await s.ctl('/_kw/health')).json()
-    assert.equal(h.ledger.pings, 2)
-    assert.equal(h.ledger.read, 60000)
-    assert.equal(h.ledger.written, 60000)
+    assert.deepEqual(h.ledger.models.m, { pings: 2, read: 60000, written: 60000, written1h: 0, input: 10, output: 2 })
     assert.equal(h.ledger.epoch, s.proxy.ledger.epoch)
+  } finally { await s.close() }
+})
+
+test('the ledger keeps models apart, and tells a 1-hour write from a 5-minute one', async () => {
+  const s = await setup()
+  try {
+    const hour = JSON.stringify({ ...JSON.parse(BODY), model: 'claude-opus-5-5', system: [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral', ttl: '1h' } }] })
+    s.api.usage = MISS
+    await s.turn(MAIN, hour)
+    await s.ctl('/_kw/chat/chat-a', { on: true })
+    s.advance(3300e3) // 5 min left on the 1-hour cache
+    assert.equal(await s.proxy.tick(), 1)
+    const h = await (await s.ctl('/_kw/health')).json()
+    assert.deepEqual(Object.keys(h.ledger.models), ['claude-opus-5-5'])
+    assert.equal(h.ledger.models['claude-opus-5-5'].written1h, 60000)
   } finally { await s.close() }
 })

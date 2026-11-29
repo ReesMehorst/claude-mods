@@ -66,9 +66,12 @@ finished turn adds its own cost to a total kept across sessions, so it counts on
 saw: days before you installed it, or with Claude Code open without it, are not in the sum (the
 header says *tracked since* the first day). A new month starts from zero.
 
-With the keep-warm proxy on, `/spent` also lists the proxy's pings (how many, and the tokens they
-read from cache or wrote). Claude Code's own cost figure leaves pings out, so they are counted
-apart and in tokens, not added to the dollar totals above.
+With the keep-warm proxy on, `/spent` also lists the proxy's pings: how many, the tokens they read
+from cache or wrote, and an estimate (`~$`) at API prices. Claude Code's own cost figure leaves
+pings out, so they are kept apart and not added to the totals above. The estimate uses a short
+price table in `summarize.ts` and covers only the models listed there (the Claude 4.x and
+5.5-generation models Claude Code uses most); pings on any other model are counted in tokens and
+left out of the estimate, and the line says how many. Prices change, so treat it as an estimate.
 
 The total lives on this machine and only counts local sessions where the mod is loaded. It won't
 count:
@@ -104,7 +107,7 @@ sends no more pings until your next message.
 - **What it costs.** A ping counts like a tiny message against your plan, or bills as a cache
   read on API credits: roughly a twentieth of re-caching on the 1-hour cache. Pings for a chat you
   never reopen are spent for nothing. `/spent` shows how many pings went out this month and
-  the tokens they used.
+  the tokens they used, with a dollar estimate where the model has a listed price.
 - **Your data.** The proxy only talks to the Anthropic API, where your requests already go. It
   keeps each chat's last request, including your login, in memory only: nothing is written to
   disk or logged, and a chat idle for a day is dropped. The proxy stops itself after a day with

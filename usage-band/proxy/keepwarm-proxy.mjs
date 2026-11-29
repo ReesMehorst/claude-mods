@@ -61,10 +61,20 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
   const chats = new Map() // session id → what to replay, and how warming it is going
   const wanted = new Map() // session id → keep-warm on/off, as usage-band set it
   const stats = { forwarded: 0, controls: 0, pings: 0, hits: 0, misses: 0, day: '', pingsToday: 0, lastActivity: now() }
-  // What the pings used, added up since this proxy started (counts only: no content). Claude Code's own
-  // cost figure never includes a ping, so usage-band reads this to add pings to the month's spend.
-  // epoch tells a restarted proxy (totals back at zero) from the same one.
-  const ledger = { epoch: `${now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, pings: 0, read: 0, written: 0, input: 0, output: 0 }
+  // What the pings used, added up per model since this proxy started (counts only: no content).
+  // Claude Code's own cost figure never includes a ping, so usage-band reads this to add pings to
+  // the month's spend. epoch tells a restarted proxy (totals back at zero) from the same one.
+  const ledger = { epoch: `${now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, models: {} }
+  const noteUse = (model, ttlMs, u) => {
+    const m = (ledger.models[model] ??= { pings: 0, read: 0, written: 0, written1h: 0, input: 0, output: 0 })
+    m.pings++
+    if (!u) return
+    m.read += u.cache_read_input_tokens ?? 0
+    m.written += u.cache_creation_input_tokens ?? 0
+    if (ttlMs > 600e3) m.written1h += u.cache_creation_input_tokens ?? 0
+    m.input += u.input_tokens ?? 0
+    m.output += u.output_tokens ?? 0
+  }
 
   const send = (path, method, headers, body) =>
     transport.request({ protocol: up.protocol, hostname: up.hostname, port: up.port || undefined, path, method, headers: { ...headers, host: up.host } })
@@ -89,7 +99,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
     if (isMain) {
       const text = body.toString('utf8')
       const prev = chats.get(id)
-      chat = { id, path: req.url, headers, body, at: now(), ttlMs: ttlOf(text), isStream: /"stream"\s*:\s*true/.test(text),
+      chat = { id, path: req.url, headers, body, at: now(), ttlMs: ttlOf(text), model: /"model"\s*:\s*"([^"]{1,100})"/.exec(text)?.[1] ?? 'unknown', isStream: /"stream"\s*:\s*true/.test(text),
         ctx: prev?.ctx ?? 0, pings: 0, missed: false, stopped: false, lastPing: null }
       chats.set(id, chat)
     }
@@ -164,16 +174,17 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
       const at = now()
       chat.pings++
       stats.pings++
-      ledger.pings++
       stats.pingsToday++
       // Unencoded, so message_start can be read; headers are not part of the cache key.
       const { 'accept-encoding': _, ...headers } = chat.headers
       const out = send(chat.path, 'POST', headers, chat.body)
       let isDone = false
+      let usage = null
       const done = (result) => {
         if (isDone) return
         isDone = true
         chat.lastPing = { at, result }
+        noteUse(chat.model, chat.ttlMs, usage)
         out.destroy()
         resolve(result)
       }
@@ -190,12 +201,7 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
           const u = messageStartUsage(head)
           if (!u && head.length < 64e3) return
           const missed = u ? isMiss(u) : false
-          if (u) {
-            ledger.read += u.cache_read_input_tokens ?? 0
-            ledger.written += u.cache_creation_input_tokens ?? 0
-            ledger.input += u.input_tokens ?? 0
-            ledger.output += u.output_tokens ?? 0
-          }
+          usage = u
           chat.at = at // either way the cache is warm now
           if (missed) { chat.missed = true; stats.misses++ } else stats.hits++
           done(missed ? 'miss' : 'hit')
