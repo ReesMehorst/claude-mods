@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { addUsage, asLimits, bar, barSvg, cacheAlerts, cacheHit, cacheLeft, cacheSegment, cacheTtl, clock, compactLine, dayKey, dayLevels, emptyCache, emptyTokens, emptyTrend, endTurn, eta, explain, fmtLeft, freshestLimits, isPaused, mayPing, pingMissed, mode, projected, recordDay, recordPing, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, turnsLeft, warnings } from './summarize'
+import { addUsage, asLimits, bar, barSvg, cacheAlerts, cacheHit, cacheLeft, cacheSegment, cacheTtl, clock, compactLine, dayKey, dayLevels, emptyCache, emptyTokens, emptyTrend, endTurn, eta, explain, fmtLeft, freshestLimits, isPaused, mayPing, pingMissed, mode, projected, recordDay, recordPing, recordSpend, recordTurn, segments, spentReport, startTurn, suggest, turnsLeft, warnings, pingDelta, recordPings, asLedger } from './summarize'
 import type { SuggestInput } from './summarize'
 import type { Segment } from './summarize'
 
@@ -344,4 +344,38 @@ test('spentReport: empty, API spend, plan value, and the month-end pace', () => 
   const both = spentReport({ month: '2026-10', since: '2026-10-17', api: 1, plan: 40 }, at(18)).split('\n')
   expect(both).toEqual(['October spend (tracked since Oct 17)', 'API spend: $1.00', 'Plan usage: $40.00 at API prices (included in your plan)']) // 2 days tracked: too early to extrapolate
   expect(spentReport({ month: '2026-10', since: '2026-10-01', api: 0, plan: 36 }, at(18))).toContain('On pace for ~$62.00 plan value by month end')
+})
+
+test('asLedger: only a well-formed ledger from the proxy', () => {
+  expect(asLedger({ epoch: 'a1', pings: 2, read: 100, written: 0, input: 9 })).toEqual({ epoch: 'a1', pings: 2, read: 100, written: 0 })
+  for (const bad of [null, 'x', {}, { epoch: '', pings: 1, read: 1, written: 1 }, { epoch: 'a', pings: -1, read: 1, written: 1 }, { epoch: 'a', pings: 1, read: NaN, written: 1 }])
+    expect(asLedger(bad)).toBeNull()
+})
+
+test('pingDelta: counts each ping once, and a restarted proxy from zero', () => {
+  const a = { epoch: 'a', pings: 2, read: 100, written: 0 }
+  expect(pingDelta(null, a)).toEqual({ delta: { n: 2, read: 100, written: 0 }, cursor: a }) // first sight: everything so far
+  const b = { epoch: 'a', pings: 5, read: 260, written: 40 }
+  expect(pingDelta(a, b)).toEqual({ delta: { n: 3, read: 160, written: 40 }, cursor: b })
+  expect(pingDelta(b, b).delta).toBeNull() // nothing new
+  const restarted = { epoch: 'z', pings: 1, read: 50, written: 0 }
+  expect(pingDelta(b, restarted)).toEqual({ delta: { n: 1, read: 50, written: 0 }, cursor: restarted })
+  expect(pingDelta(b, { epoch: 'a', pings: 1, read: 5, written: 0 }).delta).toBeNull() // went backwards: nothing counted
+})
+
+test('recordPings: adds up in the month, on top of or without spend; a new month starts fresh', () => {
+  expect(recordPings(null, at(9), null)).toBeNull()
+  let log = recordPings(null, at(9), { n: 2, read: 100e3, written: 0 })
+  expect(log).toEqual({ month: '2026-10', since: '2026-10-09', api: 0, plan: 0, ping: { n: 2, read: 100e3, written: 0 } })
+  log = recordSpend(log, at(9), 1.5, false) // spend keeps the pings
+  log = recordPings(log, at(9), { n: 1, read: 60e3, written: 20e3 })
+  expect(log).toEqual({ month: '2026-10', since: '2026-10-09', api: 1.5, plan: 0, ping: { n: 3, read: 160e3, written: 20e3 } })
+  expect(recordPings(log, new Date(2026, 10, 1, 12).getTime(), { n: 1, read: 1, written: 0 })).toEqual({ month: '2026-11', since: '2026-11-01', api: 0, plan: 0, ping: { n: 1, read: 1, written: 0 } })
+})
+
+test('spentReport: names the proxy pings apart from the spend', () => {
+  const only = spentReport({ month: '2026-10', since: '2026-10-17', api: 0, plan: 0, ping: { n: 4, read: 240e3, written: 0 } }, at(18)).split('\n')
+  expect(only).toEqual(['October spend (tracked since Oct 17)', 'Keep-warm proxy pings: 4 (240k read from cache), not included above'])
+  const both = spentReport({ month: '2026-10', since: '2026-10-17', api: 2, plan: 0, ping: { n: 1, read: 1.5e6, written: 30e3 } }, at(18)).split('\n')
+  expect(both[2]).toBe('Keep-warm proxy pings: 1 (1.5M read from cache, 30k written), not included above')
 })

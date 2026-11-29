@@ -207,3 +207,26 @@ test('reads a gzip reply for the context size, and pings without asking for one'
     assert.equal(s.proxy.chats.get('chat-a').lastPing.result, 'hit')
   } finally { await s.close() }
 })
+
+test('the ledger adds up what the pings read and wrote, and never counts real turns', async () => {
+  const s = await setup()
+  try {
+    await s.turn()
+    await s.ctl('/_kw/chat/chat-a', { on: true })
+    let h = await (await s.ctl('/_kw/health')).json()
+    assert.equal(h.ledger.pings, 0)
+    assert.match(h.ledger.epoch, /^[a-z0-9]+$/)
+    s.advance(250e3)
+    assert.equal(await s.proxy.tick(), 1) // a hit: 60000 read
+    h = await (await s.ctl('/_kw/health')).json()
+    assert.deepEqual({ ...h.ledger, epoch: undefined }, { epoch: undefined, pings: 1, read: 60000, written: 0, input: 5, output: 1 })
+    s.api.usage = MISS
+    s.advance(250e3)
+    assert.equal(await s.proxy.tick(), 1) // a miss: 60000 written
+    h = await (await s.ctl('/_kw/health')).json()
+    assert.equal(h.ledger.pings, 2)
+    assert.equal(h.ledger.read, 60000)
+    assert.equal(h.ledger.written, 60000)
+    assert.equal(h.ledger.epoch, s.proxy.ledger.epoch)
+  } finally { await s.close() }
+})
