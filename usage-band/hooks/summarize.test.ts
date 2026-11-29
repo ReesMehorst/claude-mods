@@ -357,20 +357,25 @@ test('asLedger: only a well-formed ledger from the proxy', () => {
 })
 
 test('priceOf: the model id as Claude Code sends it, or no price', () => {
-  expect(priceOf('claude-sonnet-5-5')).toEqual({ in: 2, out: 10, read: 0.1 })
-  expect(priceOf('Claude-Sonnet-5-5[1m]')).toEqual({ in: 2, out: 10, read: 0.1 })
-  expect(priceOf('claude-haiku-4-5-20251001')).toEqual({ in: 1, out: 5 })
+  expect(priceOf('claude-sonnet-5-5')).toMatchObject({ in: 2, out: 10, read: 0.1, w5: 2.5, w1: 4 })
+  expect(priceOf('Claude-Sonnet-5-5[1m]')).toEqual(priceOf('claude-sonnet-5-5'))
+  expect(priceOf('claude-sonnet-4-20250514')).toMatchObject({ in: 3, read: 0.3 }) // a dated id
+  expect(priceOf('claude-opus-5-5#long')).toEqual(priceOf('claude-opus-5-5')) // one price for any prompt size
+  expect(priceOf('claude-haiku-5-5')).toMatchObject({ in: 0.1, read: 0.01 })
+  expect(priceOf('claude-haiku-5-5#long')).toMatchObject({ in: 0.5, out: 2.5, read: 0.05, w5: 0.625, w1: 1 }) // over 100k tokens
   expect(priceOf('claude-mystery-9')).toBeNull()
 })
 
 test('pingUsd: reads, writes (5 minutes and 1 hour), input and output at API prices', () => {
-  // Sonnet 5.5: $2 in, $10 out, $0.10 read. 1M read = $0.10; 1M written (5m) = $2.50; 1M written (1h) = $4.
+  // Sonnet 5.5: $2 in, $10 out, $0.10 read, $2.50 write (5m), $4 write (1h) per million.
   expect(r6(pingUsd('claude-sonnet-5-5', use({ read: 1e6 })))).toBe(0.1)
   expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 1e6 })))).toBe(2.5)
   expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 1e6, written1h: 1e6 })))).toBe(4)
+  expect(r6(pingUsd('claude-sonnet-5-5', use({ written: 2e6, written1h: 1e6 })))).toBe(6.5) // 1M of each kind
   expect(r6(pingUsd('claude-sonnet-5-5', use({ input: 1e6, output: 1e6 })))).toBe(12)
-  // Haiku 4.5 has no read price of its own: a tenth of its $1 input.
-  expect(r6(pingUsd('claude-haiku-4-5', use({ read: 1e6 })))).toBe(0.1)
+  expect(r6(pingUsd('claude-opus-4-6', use({ read: 1e6 })))).toBe(0.5)
+  expect(r6(pingUsd('claude-haiku-5-5', use({ read: 1e6 })))).toBe(0.01)
+  expect(r6(pingUsd('claude-haiku-5-5#long', use({ read: 1e6 })))).toBe(0.05) // five times as much over 100k tokens
   expect(pingUsd('claude-mystery-9', use({ read: 1e6 }))).toBeNull()
 })
 

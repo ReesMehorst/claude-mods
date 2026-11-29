@@ -202,31 +202,49 @@ export const asLedger = (v: unknown): PingLedger | null => {
 }
 
 // --- Ping prices --------------------------------------------------------------------------
-// API prices in USD per million tokens, for the models the proxy's pings can run on. A cache read
-// is priced as listed where a model has its own price, else at a tenth of input; a cache write at
-// 1.25x input (5-minute) or 2x (1-hour). A model that is not listed has no price: its pings are
-// counted but not priced. Prices change: check them against the API pricing page when models change.
-type Price = { in: number; out: number; read?: number }
+// API prices in USD per million tokens, from Anthropic's model pricing table: input, output, cache
+// read ("hits and refreshes"), and cache write for 5 minutes and for 1 hour. Prices change, so check
+// them against that table when models change. A model that is not listed has no price: its pings
+// are counted but not priced. A model with a different price for prompts over 100k tokens lists it
+// as `long`; the proxy sends those pings as `model#long`.
+type Price = { in: number; out: number; read: number; w5: number; w1: number; long?: Price }
+const price = (i: number, out: number, read: number, w5: number, w1: number, long?: Price): Price => ({ in: i, out, read, w5, w1, long })
 const PRICES: Record<string, Price> = {
-  'claude-fable-5-2': { in: 8, out: 40, read: 0.2 },
-  'claude-opus-5-5': { in: 4, out: 20, read: 0.2 },
-  'claude-sonnet-5-5': { in: 2, out: 10, read: 0.1 },
-  'claude-opus-4-8': { in: 5, out: 25 },
-  'claude-opus-4-7': { in: 5, out: 25 },
-  'claude-opus-4-6': { in: 5, out: 25 },
-  'claude-sonnet-4-6': { in: 3, out: 15 },
-  'claude-haiku-4-5': { in: 1, out: 5 },
+  'claude-fable-5-2': price(8, 40, 0.2, 10, 16),
+  'claude-mythos-5-2': price(8, 40, 0.2, 10, 16),
+  'claude-opus-5-5': price(4, 20, 0.2, 5, 8),
+  'claude-sonnet-5-5': price(2, 10, 0.1, 2.5, 4),
+  'claude-haiku-5-5': price(0.1, 0.5, 0.01, 0.125, 0.2, price(0.5, 2.5, 0.05, 0.625, 1)),
+  'claude-fable-5-1': price(10, 50, 0.25, 12.5, 20),
+  'claude-mythos-5-1': price(10, 50, 0.25, 12.5, 20),
+  'claude-fable-5': price(10, 50, 1, 12.5, 20),
+  'claude-mythos-5': price(10, 50, 1, 12.5, 20),
+  'claude-opus-5': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-8': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-7': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-6': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-5': price(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-1': price(15, 75, 1.5, 18.75, 30),
+  'claude-opus-4': price(15, 75, 1.5, 18.75, 30),
+  'claude-sonnet-5': price(2, 10, 0.2, 2.5, 4),
+  'claude-sonnet-4-6': price(3, 15, 0.3, 3.75, 6),
+  'claude-sonnet-4-5': price(3, 15, 0.3, 3.75, 6),
+  'claude-sonnet-4': price(3, 15, 0.3, 3.75, 6),
+  'claude-haiku-4-5': price(1, 5, 0.1, 1.25, 2),
 }
 
-// The listed price of a model id as Claude Code sends it: without a [1m] suffix or a date.
-export const priceOf = (model: string): Price | null => PRICES[model.toLowerCase().replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')] ?? null
+// The price of a ledger entry's model: the id as Claude Code sends it, without a [1m] suffix or a
+// date, and `#long` for a prompt over 100k tokens. Null when the model has no listed price.
+export const priceOf = (model: string): Price | null => {
+  const isLong = model.endsWith('#long')
+  const p = PRICES[model.toLowerCase().replace(/#long$/, '').replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')]
+  return p ? (isLong && p.long ? p.long : p) : null
+}
 
 // What these pings cost at API prices: null for a model with no listed price.
 export const pingUsd = (model: string, u: Pick<ModelUse, 'read' | 'written' | 'written1h' | 'input' | 'output'>): number | null => {
   const p = priceOf(model)
-  if (!p) return null
-  const write5m = u.written - u.written1h
-  return (u.input * p.in + u.output * p.out + u.read * (p.read ?? p.in * 0.1) + write5m * p.in * 1.25 + u.written1h * p.in * 2) / 1e6
+  return p ? (u.input * p.in + u.output * p.out + u.read * p.read + (u.written - u.written1h) * p.w5 + u.written1h * p.w1) / 1e6 : null
 }
 
 // The pings made since the cursor (the last ledger counted), priced, and the new cursor. The same

@@ -243,3 +243,17 @@ test('the ledger keeps models apart, and tells a 1-hour write from a 5-minute on
     assert.equal(h.ledger.models['claude-opus-5-5'].written1h, 60000)
   } finally { await s.close() }
 })
+
+test('a ping on a prompt over 100k tokens goes in its own ledger entry', async () => {
+  const s = await setup({ minTokens: 1000 })
+  try {
+    s.api.usage = { input_tokens: 5, cache_read_input_tokens: 150000, cache_creation_input_tokens: 0, output_tokens: 1 }
+    await s.turn()
+    await s.ctl('/_kw/chat/chat-a', { on: true })
+    s.advance(250e3)
+    assert.equal(await s.proxy.tick(), 1)
+    const h = await (await s.ctl('/_kw/health')).json()
+    assert.deepEqual(Object.keys(h.ledger.models), ['m#long'])
+    assert.equal(h.ledger.models['m#long'].read, 150000)
+  } finally { await s.close() }
+})

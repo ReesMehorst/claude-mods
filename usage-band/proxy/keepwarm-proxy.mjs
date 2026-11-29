@@ -65,8 +65,12 @@ export function createProxy({ upstream = 'https://api.anthropic.com', now = () =
   // Claude Code's own cost figure never includes a ping, so usage-band reads this to add pings to
   // the month's spend. epoch tells a restarted proxy (totals back at zero) from the same one.
   const ledger = { epoch: `${now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, models: {} }
+  // A request with a prompt over 100k tokens goes in its own entry (`model#long`): some models charge
+  // more for long prompts, and usage-band prices each entry.
+  const LONG_PROMPT = 100000
   const noteUse = (model, ttlMs, u) => {
-    const m = (ledger.models[model] ??= { pings: 0, read: 0, written: 0, written1h: 0, input: 0, output: 0 })
+    const key = u && contextTokens(u) > LONG_PROMPT ? `${model}#long` : model
+    const m = (ledger.models[key] ??= { pings: 0, read: 0, written: 0, written1h: 0, input: 0, output: 0 })
     m.pings++
     if (!u) return
     m.read += u.cache_read_input_tokens ?? 0

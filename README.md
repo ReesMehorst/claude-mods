@@ -68,10 +68,11 @@ header says *tracked since* the first day). A new month starts from zero.
 
 With the keep-warm proxy on, `/spent` also lists the proxy's pings: how many, the tokens they read
 from cache or wrote, and an estimate (`~$`) at API prices. Claude Code's own cost figure leaves
-pings out, so they are kept apart and not added to the totals above. The estimate uses a short
-price table in `summarize.ts` and covers only the models listed there (the Claude 4.x and
-5.5-generation models Claude Code uses most); pings on any other model are counted in tokens and
-left out of the estimate, and the line says how many. Prices change, so treat it as an estimate.
+pings out, so they are kept apart and not added to the totals above. The estimate uses a price
+table in `summarize.ts`, copied from Anthropic's model pricing (cache reads, 5-minute and 1-hour
+writes, and Haiku 5.5's higher price over 100k tokens). A model missing from the table is counted
+in tokens and left out of the estimate, and the line says how many. Prices change, so treat it as
+an estimate.
 
 The total lives on this machine and only counts local sessions where the mod is loaded. It won't
 count:
