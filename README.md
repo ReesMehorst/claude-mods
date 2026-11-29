@@ -18,6 +18,8 @@ Answer `y` to add the marketplace, then pick a scope.
 
 ### usage-band
 
+[Full README](./usage-band/README.md)
+
 A band above the prompt that shows where your session stands, with a small orange mascot
 that tells you the one thing worth doing next.
 
@@ -135,6 +137,8 @@ toggles a one-line view there too.
 
 ### github-pane
 
+[Full README](./github-pane/README.md)
+
 `/github` opens a live pane for the repo you're in (needs the [`gh`](https://cli.github.com) CLI, signed in).
 
 - **This branch**: the PR for your checked-out branch, pinned above the tabs.
@@ -166,6 +170,8 @@ toggles a one-line view there too.
 
 ### test-pane
 
+[Full README](./test-pane/README.md)
+
 A live pane of the tests Claude runs through Bash. It opens by itself on the first test run
 of a session (closing it keeps it closed; `/tests` brings it back).
 
@@ -186,6 +192,8 @@ of a session (closing it keeps it closed; `/tests` brings it back).
 - The last 8 of up to 30 runs sit at the bottom; pick one to view it, *Clear* empties the list.
 
 ### theme-builder
+
+[Full README](./theme-builder/README.md)
 
 A skill that makes your own theme mod for the Claude desktop and mobile apps. Ask for one in
 your own words: "make me a theme like a rainy Tokyo night", "a theme in my brand's teal".
